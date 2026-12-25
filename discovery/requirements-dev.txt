@@ -1,0 +1,9 @@
+osmnx
+geopandas
+contextily
+folium
+shapely
+mercantile
+mapbox-vector-tile
+matplotlib
+requests>=2.31.0

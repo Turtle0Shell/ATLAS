@@ -1,0 +1,31 @@
+# Virtual environments
+venv/
+.venv/
+env/
+ENV/
+
+# Python & OSMnx caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+cache/
+
+# Secrets & local credentials (critical for a public repo)
+.env
+.env.*
+client_secret*.json
+token.json
+
+# Local collector outputs & test dumps
+output/
+pipelines/tomtom/output/
+flow_tiles_*.zip
+incidents_*.json
+weather_*.json
+weather_comparison_output.json
+
+# IDE & OS files
+.vscode/
+.idea/
+.DS_Store
