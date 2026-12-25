@@ -1,4 +1,6 @@
+import html
 import json
+import logging
 import os
 import re
 import sys
@@ -19,15 +21,24 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 # =====================================================================
-# 1. CONFIGURATION & PORTABLE PATHS
+# 1. LOGGING, CONFIGURATION & PORTABLE PATHS
 # =====================================================================
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%SZ",
+)
+logging.Formatter.converter = time.gmtime
+logger = logging.getLogger("atlas_bronze")
+
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "active_tiles_z13.json"
 OUTPUT_DIR = BASE_DIR / "output"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+ALERT_SENT_MARKER = OUTPUT_DIR / ".alert_sent"
 
-INTERVAL_SECONDS = 300  # 5-minute rotation cadence
-MAX_WORKERS = 4         # Stays safely under TomTom's 5 req/sec QPS limit
+INTERVAL_SECONDS = 300        # 5-minute key rotation cadence
+MAX_WORKERS = 4               # Stays safely under TomTom's 5 req/sec QPS limit
 MAX_FAILED_TILE_RATIO = 0.10  # Flag run as failed if >10% of tiles error out
 
 QUOTA_HINTS = (
@@ -80,7 +91,59 @@ ACTIVE_TILES_Z13 = [tuple(pair) for pair in TILE_CONFIG["active_tiles"]]
 
 
 # =====================================================================
-# 2. DYNAMIC 6-KEY POOL WITH 5-MIN ROTATION & INSTANT MID-RUN FAILOVER
+# 2. TELEGRAM ALERTS
+# =====================================================================
+def get_github_run_url() -> str | None:
+    server = os.environ.get("GITHUB_SERVER_URL", "").strip()
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    run_id = os.environ.get("GITHUB_RUN_ID", "").strip()
+    if server and repo and run_id:
+        return f"{server}/{repo}/actions/runs/{run_id}"
+    return None
+
+
+def send_telegram_alert(title: str, lines: list[str], silent: bool = False) -> bool:
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat_id:
+        logger.info("Telegram credentials not configured; skipping notification.")
+        return False
+
+    body_lines = [f"<b>{html.escape(title)}</b>"]
+    body_lines.extend(html.escape(line) for line in lines)
+
+    run_url = get_github_run_url()
+    if run_url:
+        body_lines.append(f'\n<a href="{html.escape(run_url)}">Open GitHub Actions Run</a>')
+
+    message = "\n".join(body_lines)
+    if len(message) > 3900:
+        message = message[:3850] + "\n... [truncated]"
+
+    try:
+        resp = requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={
+                "chat_id": chat_id,
+                "text": message,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+                "disable_notification": silent,
+            },
+            timeout=10,
+        )
+        if not resp.ok:
+            logger.warning("Telegram API returned HTTP %s: %s", resp.status_code, resp.text[:150])
+            return False
+        return True
+    except requests.RequestException as exc:
+        # Log only exception type so the bot token URL is never exposed
+        logger.warning("Telegram request failed: %s", type(exc).__name__)
+        return False
+
+
+# =====================================================================
+# 3. DYNAMIC 6-KEY POOL WITH 5-MIN ROTATION & INSTANT MID-RUN FAILOVER
 # =====================================================================
 @dataclass
 class KeyState:
@@ -111,10 +174,15 @@ class TomTomKeyPool:
         self._current_idx = slot % len(self._keys)
         self.failover_events: list[dict] = []
 
-        print(
-            f"[INFO] Loaded {len(self._keys)} TomTom keys. "
-            f"Primary for this run: {self._keys[self._current_idx].name}"
+        logger.info(
+            "Loaded %d TomTom keys. Primary for this run: %s",
+            len(self._keys),
+            self._keys[self._current_idx].name,
         )
+
+    @property
+    def key_count(self) -> int:
+        return len(self._keys)
 
     def sanitize(self, text: object) -> str:
         """Scrub raw key values before logging in a public repo."""
@@ -188,7 +256,7 @@ class TomTomKeyPool:
                 "status_code": status_code,
                 "action": action,
             })
-            print(f"[WARN] {key_name} returned HTTP {status_code} -> {action}; switching to {next_name}")
+            logger.warning("%s returned HTTP %d -> %s; switching to %s", key_name, status_code, action, next_name)
 
     def summary(self) -> dict:
         with self._lock:
@@ -221,7 +289,7 @@ def tomtom_get_with_failover(
     headers: dict | None = None,
     timeout: int = 20,
 ) -> requests.Response:
-    max_attempts = len(key_pool._keys) + 2
+    max_attempts = key_pool.key_count + 2
 
     for _ in range(max_attempts):
         key_state = key_pool.acquire_key()
@@ -248,7 +316,7 @@ def tomtom_get_with_failover(
 
 
 # =====================================================================
-# 3. TOMTOM COLLECTORS (FLOW VECTOR TILES + INCIDENTS)
+# 4. TOMTOM COLLECTORS (FLOW VECTOR TILES + INCIDENTS)
 # =====================================================================
 def fetch_single_tile(session: requests.Session, key_pool: TomTomKeyPool, x: int, y: int):
     if API_MODE == "orbis_v2":
@@ -302,16 +370,19 @@ def collect_flow_tiles_zip(
                         manifest["downloaded_tiles"] += 1
                 except Exception as exc:
                     safe_err = key_pool.sanitize(exc)
-                    print(f"[WARN] Failed tile ({x}, {y}): {safe_err}")
+                    logger.warning("Failed tile (%d, %d): %s", x, y, safe_err)
                     manifest["failed_tiles"].append({"x": x, "y": y, "error": safe_err})
 
         manifest["key_pool_summary"] = key_pool.summary()
         zf.writestr("manifest.json", json.dumps(manifest, indent=2))
 
-    print(
-        f"[INFO] Packaged {manifest['downloaded_tiles']}/{len(ACTIVE_TILES_Z13)} tiles "
-        f"(empty_204={manifest['empty_204_tiles']}, failed={len(manifest['failed_tiles'])}) "
-        f"into {zip_path.name}"
+    logger.info(
+        "Packaged %d/%d tiles (empty_204=%d, failed=%d) into %s",
+        manifest["downloaded_tiles"],
+        len(ACTIVE_TILES_Z13),
+        manifest["empty_204_tiles"],
+        len(manifest["failed_tiles"]),
+        zip_path.name,
     )
     return zip_path, manifest
 
@@ -321,7 +392,7 @@ def collect_incidents_json(
     key_pool: TomTomKeyPool,
     timestamp_str: str,
     iso_now: str,
-) -> Path:
+) -> tuple[Path, int]:
     json_path = OUTPUT_DIR / f"incidents_{timestamp_str}.json"
 
     url_v2 = "https://api.tomtom.com/maps/orbis/traffic/incidents/details"
@@ -333,9 +404,9 @@ def collect_incidents_json(
     )
     used_endpoint = "orbis_v2"
 
-    # Only fall back to Orbis v1 on endpoint/schema errors (never waste quota on auth/rate errors)
+    # Only fall back to Orbis v1 on endpoint/schema errors (never on auth/rate errors)
     if resp.status_code in (400, 404, 410):
-        print(f"[WARN] Incidents v2 returned HTTP {resp.status_code}; falling back to orbis_v1")
+        logger.warning("Incidents v2 returned HTTP %d; falling back to orbis_v1", resp.status_code)
         url_v1 = "https://api.tomtom.com/maps/orbis/traffic/incidentDetails"
         fields_query = (
             "{incidents{type,geometry{type,coordinates},"
@@ -362,26 +433,24 @@ def collect_incidents_json(
         )
 
     raw_payload = resp.json()
+    incident_count = len(raw_payload.get("incidents", []))
     enriched_payload = {
         "captured_at_utc": iso_now,
         "api_mode": used_endpoint,
         "bbox": BBOX,
-        "incident_count": len(raw_payload.get("incidents", [])),
+        "incident_count": incident_count,
         "data": raw_payload,
     }
 
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(enriched_payload, f, ensure_ascii=False, indent=2)
 
-    print(
-        f"[INFO] Saved {enriched_payload['incident_count']} incidents into "
-        f"{json_path.name} (via {used_endpoint})"
-    )
-    return json_path
+    logger.info("Saved %d incidents into %s (via %s)", incident_count, json_path.name, used_endpoint)
+    return json_path, incident_count
 
 
 # =====================================================================
-# 4. OPEN-METEO COLLECTOR (HOURLY 4-POINT FORECAST + AIR QUALITY)
+# 5. OPEN-METEO COLLECTOR (HOURLY 4-POINT FORECAST + AIR QUALITY)
 # =====================================================================
 def collect_weather_json(session: requests.Session, timestamp_str: str, iso_now: str) -> Path:
     json_path = OUTPUT_DIR / f"weather_{timestamp_str}.json"
@@ -418,13 +487,10 @@ def collect_weather_json(session: requests.Session, timestamp_str: str, iso_now:
     aq_data = aq_resp.json()
     aq_list = aq_data if isinstance(aq_data, list) else [aq_data]
 
-    locations = []
-    for i, pt in enumerate(WEATHER_POINTS):
-        locations.append({
-            **pt,
-            "forecast": fc_list[i],
-            "air_quality": aq_list[i],
-        })
+    locations = [
+        {**pt, "forecast": fc_list[i], "air_quality": aq_list[i]}
+        for i, pt in enumerate(WEATHER_POINTS)
+    ]
 
     payload = {
         "captured_at_utc": iso_now,
@@ -435,12 +501,12 @@ def collect_weather_json(session: requests.Session, timestamp_str: str, iso_now:
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
 
-    print(f"[INFO] Saved 4-point Open-Meteo Forecast + Air Quality into {json_path.name}")
+    logger.info("Saved 4-point Open-Meteo Forecast + Air Quality into %s", json_path.name)
     return json_path
 
 
 # =====================================================================
-# 5. GOOGLE DRIVE UPLOAD (WITH RETRIES & DAILY YYYY-MM-DD PARTITIONING)
+# 6. GOOGLE DRIVE UPLOAD (WITH RETRIES & DAILY YYYY-MM-DD PARTITIONING)
 # =====================================================================
 def get_drive_service():
     scope = os.environ.get("GDRIVE_SCOPE", "https://www.googleapis.com/auth/drive.file").strip()
@@ -493,28 +559,34 @@ def upload_file_to_drive(service, local_path: Path, parent_folder_id: str, mime_
         .create(body=file_metadata, media_body=media, fields="id, name")
         .execute(num_retries=3)
     )
-    print(f"[INFO] Uploaded {uploaded['name']} to Google Drive (File ID: {uploaded['id']})")
+    logger.info("Uploaded %s to Google Drive (File ID: %s)", uploaded["name"], uploaded["id"])
 
 
 # =====================================================================
-# 6. MAIN ENTRYPOINT (DECOUPLED STREAMS + HONEST EXIT CODE)
+# 7. MAIN ENTRYPOINT (DECOUPLED STREAMS + TELEGRAM ALERTS)
 # =====================================================================
 def main():
+    ALERT_SENT_MARKER.unlink(missing_ok=True)
+
     now_utc = datetime.now(timezone.utc)
     timestamp_str = now_utc.strftime("%Y%m%d_%H%M")
     date_str = now_utc.strftime("%Y-%m-%d")
     iso_now = now_utc.isoformat()
 
     force_weather = os.environ.get("FORCE_WEATHER", "false").strip().lower() == "true"
+    force_telegram = os.environ.get("FORCE_TELEGRAM", "false").strip().lower() == "true"
     run_weather = force_weather or (now_utc.minute < 5)
+    is_daily_heartbeat = (now_utc.hour == 0 and now_utc.minute < 5)
 
-    print(f"=== Starting ATLAS Bronze Collection ({iso_now}) ===")
+    logger.info("=== Starting ATLAS Bronze Collection (%s) ===", iso_now)
     session = create_http_session()
     key_pool = TomTomKeyPool(interval_seconds=INTERVAL_SECONDS)
 
     errors: list[str] = []
     flow_path: Path | None = None
+    manifest: dict | None = None
     incidents_path: Path | None = None
+    incident_count: int | None = None
     weather_path: Path | None = None
 
     # 1. Collect Traffic Flow Vector Tiles
@@ -531,7 +603,7 @@ def main():
 
     # 2. Collect Traffic Incidents (independent of Flow)
     try:
-        incidents_path = collect_incidents_json(session, key_pool, timestamp_str, iso_now)
+        incidents_path, incident_count = collect_incidents_json(session, key_pool, timestamp_str, iso_now)
     except Exception as exc:
         errors.append(f"Incidents collection failed: {key_pool.sanitize(exc)}")
 
@@ -542,9 +614,10 @@ def main():
         except Exception as exc:
             errors.append(f"Weather collection failed: {exc}")
     else:
-        print(f"[INFO] Skipping hourly weather on minute :{now_utc.minute:02d}")
+        logger.info("Skipping hourly weather on minute :%02d", now_utc.minute)
 
-    print(f"[INFO] TomTom key usage summary: {json.dumps(key_pool.summary())}")
+    key_summary = key_pool.summary()
+    logger.info("TomTom key usage summary: %s", json.dumps(key_summary))
 
     # 4. Upload each collected artifact independently to Google Drive
     try:
@@ -571,13 +644,54 @@ def main():
             except Exception as exc:
                 errors.append(f"Drive upload failed for '{label}': {exc}")
 
+    # 5. Send Telegram alerts (failures, key failovers, or daily/forced heartbeat)
+    exhausted = key_summary.get("exhausted_keys", [])
+    failovers = key_summary.get("failover_events", [])
+    key_usage_str = ", ".join(
+        f"{k}:{v}" for k, v in key_summary.get("requests_by_key", {}).items()
+    ) or "none"
+
     if errors:
-        print("=== ATLAS Bronze Collection Finished WITH ERRORS ===")
+        logger.error("=== ATLAS Bronze Collection Finished WITH ERRORS ===")
         for err in errors:
-            print(f"[ERROR] {err}")
+            logger.error("%s", err)
+
+        alert_lines = [
+            f"UTC: {timestamp_str}",
+            f"Keys used: {key_usage_str}",
+            f"Exhausted keys: {', '.join(exhausted) if exhausted else 'none'}",
+            "Errors:",
+            *[f"- {e}" for e in errors[:8]],
+        ]
+        if send_telegram_alert("🚨 ATLAS Bronze FAILED", alert_lines, silent=False):
+            ALERT_SENT_MARKER.write_text("1", encoding="utf-8")
         sys.exit(1)
 
-    print("=== ATLAS Bronze Collection Completed Successfully ===")
+    if exhausted or failovers:
+        alert_lines = [
+            f"UTC: {timestamp_str}",
+            f"Run recovered via failover. Keys used: {key_usage_str}",
+            f"Exhausted keys: {', '.join(exhausted) if exhausted else 'none'}",
+            f"Failover events: {len(failovers)}",
+        ]
+        send_telegram_alert("⚠️ ATLAS Key Failover Warning", alert_lines, silent=False)
+    elif is_daily_heartbeat or force_telegram:
+        tiles_str = (
+            f"{manifest['downloaded_tiles']}/{manifest['total_expected_tiles']} "
+            f"(204 empty: {manifest['empty_204_tiles']})"
+            if manifest
+            else "N/A"
+        )
+        alert_lines = [
+            f"UTC: {timestamp_str}",
+            f"Tiles captured: {tiles_str}",
+            f"Incidents captured: {incident_count if incident_count is not None else 'N/A'}",
+            f"Weather captured: {'yes' if weather_path else 'no'}",
+            f"Keys used: {key_usage_str}",
+        ]
+        send_telegram_alert("✅ ATLAS Daily Heartbeat", alert_lines, silent=not force_telegram)
+
+    logger.info("=== ATLAS Bronze Collection Completed Successfully ===")
 
 
 if __name__ == "__main__":
