@@ -11,6 +11,14 @@ on:
         required: false
         default: false
         type: boolean
+      force_telegram:
+        description: 'Send a test Telegram heartbeat message on this run'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
 
 concurrency:
   group: atlas-bronze-collector
@@ -25,11 +33,13 @@ jobs:
         working-directory: pipelines/tomtom
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Checkout collector pipeline only
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: pipelines/tomtom
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.12'
           cache: 'pip'
@@ -53,15 +63,33 @@ jobs:
           GDRIVE_INCIDENTS_FOLDER_ID: ${{ secrets.GDRIVE_INCIDENTS_FOLDER_ID }}
           GDRIVE_WEATHER_FOLDER_ID: ${{ secrets.GDRIVE_WEATHER_FOLDER_ID }}
           GDRIVE_EVENTS_FOLDER_ID: ${{ secrets.GDRIVE_EVENTS_FOLDER_ID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           FORCE_WEATHER: ${{ inputs.force_weather || 'false' }}
+          FORCE_TELEGRAM: ${{ inputs.force_telegram || 'false' }}
         run: python collect_bronze.py
 
       # Preserve downloaded snapshots as a 7-day GitHub artifact if Drive upload fails
       - name: Backup local output on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: failed-run-bronze-${{ github.run_id }}
           path: pipelines/tomtom/output/
           if-no-files-found: ignore
           retention-days: 7
+
+      # Catch crashes that happen before Python can alert (e.g., pip failure or runner timeout)
+      - name: Notify Telegram if job crashed before Python alert
+        if: failure()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [ ! -f output/.alert_sent ] && [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
+            RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+              --data-urlencode "text=🚨 ATLAS workflow crashed before Python completed (setup/timeout error). Logs: ${RUN_URL}" \
+              > /dev/null
+          fi
